@@ -9,9 +9,11 @@
 #include <algorithm>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string_view>
+#include <vector>
 #include "store.h"
 
 #include "Store.h"
@@ -121,7 +123,7 @@ bool Store::answerRequest(InputBuffer *input, OutputBuffer *output, int fd)
         logger(LG_INFO, "Query: %s", line);
     if (!strncmp(line, "GET ", 4))
         answerGetRequest(input, output, lstrip((char *)line + 4), fd);
-    else if (!strcmp(line, "STREAM 1"))
+    else if (!strcmp(line, "STREAM") || !strcmp(line, "STREAM 1"))
         stream(input, output, fd);
     else if (!strcmp(line, "GET"))
         answerGetRequest(input, output, "", fd); // only to get error message
@@ -196,7 +198,7 @@ bool send_frame(int fd, const string &name, OutputBuffer *output)
 }
 
 bool send_table_frames(int fd, InputBuffer *input, OutputBuffer *output, Table *table,
-                       const string &columns, const set<void *> &changes, bool initial)
+                       const vector<string> &lines, const set<void *> &changes, bool initial)
 {
     unsigned index = 0;
     auto next = changes.begin();
@@ -204,7 +206,8 @@ bool send_table_frames(int fd, InputBuffer *input, OutputBuffer *output, Table *
     do {
         more = false;
         bool rendered = on_core_thread([&] {
-            input->addLine(columns);
+            for (const string &line : lines)
+                input->addLine(line);
             input->addLine("OutputFormat: json");
             Query query(input, output, table);
             if (output->hasError())
@@ -315,19 +318,39 @@ void stream_annotation_changed(const char *table, const char *host_name, const c
 
 void Store::stream(InputBuffer *input, OutputBuffer *output, int fd)
 {
-    map<string, string> columns;
-    for (const char *name : stream_tables) {
-        string prefix = string(name) + ": ";
-        string line = input->moreLines() ? input->nextLine() : "";
-        if (line.compare(0, prefix.size(), prefix) || line.size() == prefix.size()) {
-            output->setError(RESPONSE_CODE_INVALID_HEADER, "Expected %scolumns", prefix.c_str());
+    // LQL-style subscription block: a line naming a known table starts a
+    // subscription for it; Columns:/Filter:/... lines apply to that table.
+    map<string, vector<string>> lines;
+    const char *current = nullptr;
+    while (input->moreLines()) {
+        string line = input->nextLine();
+        const char *table = NULL;
+        for (const char *name : stream_tables) {
+            if (!strcmp(line.c_str(), name)) {
+                table = name;
+                break;
+            }
+        }
+        if (table) {
+            current = table;
+            lines[table].clear();
+            continue; // the table name line is not a query header
+        }
+        if (current == NULL) {
+            output->setError(RESPONSE_CODE_INVALID_HEADER, "stream header must name a table first");
             return;
         }
-        columns[name] = "Columns: " + line.substr(prefix.size());
+        lines[current].push_back(line);
     }
-    if (input->moreLines()) {
-        output->setError(RESPONSE_CODE_INVALID_HEADER, "Unexpected stream header");
+    if (lines.empty()) {
+        output->setError(RESPONSE_CODE_INVALID_HEADER, "no tables to stream");
         return;
+    }
+    // canonical order for the tables that were subscribed
+    vector<const char *> subscribed;
+    for (const char *name : stream_tables) {
+        if (lines.count(name))
+            subscribed.push_back(name);
     }
     struct timeval timeout = {5, 0};
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
@@ -339,10 +362,10 @@ void Store::stream(InputBuffer *input, OutputBuffer *output, int fd)
         Changes batch;
         batch.swap(pending);
         lock.unlock();
-        for (const char *name : stream_tables) {
+        for (const char *name : subscribed) {
             if (!initial && !batch.count(name))
                 continue;
-            connected = send_table_frames(fd, input, output, findTable(name), columns[name], batch[name], initial);
+            connected = send_table_frames(fd, input, output, findTable(name), lines[name], batch[name], initial);
             if (!connected)
                 break;
         }
