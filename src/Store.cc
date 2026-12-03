@@ -123,7 +123,7 @@ bool Store::answerRequest(InputBuffer *input, OutputBuffer *output, int fd)
         logger(LG_INFO, "Query: %s", line);
     if (!strncmp(line, "GET ", 4))
         answerGetRequest(input, output, lstrip((char *)line + 4), fd);
-    else if (!strcmp(line, "STREAM") || !strcmp(line, "STREAM 1"))
+    else if (!strcmp(line, "STREAM"))
         stream(input, output, fd);
     else if (!strcmp(line, "GET"))
         answerGetRequest(input, output, "", fd); // only to get error message
@@ -318,26 +318,28 @@ void stream_annotation_changed(const char *table, const char *host_name, const c
 
 void Store::stream(InputBuffer *input, OutputBuffer *output, int fd)
 {
-    // LQL-style subscription block: a line naming a known table starts a
-    // subscription for it; Columns:/Filter:/... lines apply to that table.
+    // LQL-style subscription block: 'GET <table>' starts a subscription for
+    // the table; Columns:/Filter:/... lines apply to that table.
     map<string, vector<string>> lines;
     const char *current = nullptr;
     while (input->moreLines()) {
         string line = input->nextLine();
         const char *table = NULL;
-        for (const char *name : stream_tables) {
-            if (!strcmp(line.c_str(), name)) {
-                table = name;
-                break;
+        if (!line.compare(0, 4, "GET ")) {
+            for (const char *name : stream_tables) {
+                if (!strcmp(line.c_str() + 4, name)) {
+                    table = name;
+                    break;
+                }
             }
         }
         if (table) {
             current = table;
             lines[table].clear();
-            continue; // the table name line is not a query header
+            continue; // the GET line is not a query header
         }
         if (current == NULL) {
-            output->setError(RESPONSE_CODE_INVALID_HEADER, "stream header must name a table first");
+            output->setError(RESPONSE_CODE_INVALID_HEADER, "stream headers must start with 'GET <table>'");
             return;
         }
         lines[current].push_back(line);

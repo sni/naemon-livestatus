@@ -74,20 +74,30 @@ will result in something like this:
 
 ### Streaming updates
 
-Send `STREAM 1` on a dedicated socket. Specify the columns for each table
-in the order shown below. End the request with a blank line.
+Send `STREAM` on a dedicated socket. Subscribe to tables with `GET <table>`
+lines followed by LQL headers (`Columns:`, `Filter:`, ...), like a regular
+query without the table name in the `GET`. End the request with a blank line.
 
 ```
-STREAM 1
-status: program_start nagios_pid
-hosts: name state plugin_output
-services: host_name description state plugin_output
-comments: id host_name service_description comment
-downtimes: id host_name service_description start_time end_time
-hostgroups: name num_hosts_down
-servicegroups: name num_services_crit
-timeperiods: name in
-contacts: name modified_attributes
+STREAM
+GET status
+Columns: program_start nagios_pid
+GET hosts
+Columns: name state plugin_output
+GET services
+Columns: host_name description state plugin_output
+GET comments
+Columns: id host_name service_description comment
+GET downtimes
+Columns: id host_name service_description start_time end_time
+GET hostgroups
+Columns: name num_hosts_down
+GET servicegroups
+Columns: name num_services_crit
+GET timeperiods
+Columns: name in
+GET contacts
+Columns: name modified_attributes
 
 ```
 
