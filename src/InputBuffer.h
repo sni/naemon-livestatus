@@ -41,6 +41,7 @@ public:
     int readRequest();
     bool moreLines() { return !_requestlines.empty(); }
     string nextLine();
+    void addLine(const string &line) { _requestlines.push_back(line); }
 
 private:
     void storeRequestLine(char *line, int length);

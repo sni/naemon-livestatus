@@ -358,8 +358,14 @@ void close_socket()
     }
 }
 
-int broker_host(int event_type __attribute__ ((__unused__)), void *data __attribute__ ((__unused__)))
+int broker_object_status(int event_type, void *data)
 {
+    if (event_type == NEBCALLBACK_HOST_STATUS_DATA)
+        stream_changed("hosts", ((nebstruct_host_status_data *)data)->object_ptr);
+    else if (event_type == NEBCALLBACK_SERVICE_STATUS_DATA)
+        stream_changed("services", ((nebstruct_service_status_data *)data)->object_ptr);
+    else
+        stream_changed("contacts", ((nebstruct_contact_status_data *)data)->object_ptr);
     g_counters[COUNTER_NEB_CALLBACKS]++;
     return 0;
 }
@@ -370,12 +376,14 @@ int broker_check(int event_type, void *data)
     int result = NEB_OK;
     if (event_type == NEBCALLBACK_SERVICE_CHECK_DATA) {
         nebstruct_service_check_data *c = (nebstruct_service_check_data *)data;
+        stream_changed("services", c->object_ptr);
         if (c->type == NEBTYPE_SERVICECHECK_PROCESSED) {
             g_counters[COUNTER_SERVICE_CHECKS]++;
         }
     }
     else if (event_type == NEBCALLBACK_HOST_CHECK_DATA) {
         nebstruct_host_check_data *c = (nebstruct_host_check_data *)data;
+        stream_changed("hosts", c->object_ptr);
         if (c->type == NEBTYPE_HOSTCHECK_PROCESSED) {
             g_counters[COUNTER_HOST_CHECKS]++;
         }
@@ -390,6 +398,7 @@ int broker_comment(int event_type __attribute__ ((__unused__)), void *data)
 {
     nebstruct_comment_data *co = (nebstruct_comment_data *)data;
     store_register_comment(co);
+    stream_annotation_changed("comments", co->host_name, co->service_description);
     g_counters[COUNTER_NEB_CALLBACKS]++;
     pthread_cond_broadcast(&g_wait_cond[WT_ALL]);
     pthread_cond_broadcast(&g_wait_cond[WT_COMMENT]);
@@ -400,6 +409,7 @@ int broker_downtime(int event_type __attribute__ ((__unused__)), void *data)
 {
     nebstruct_downtime_data *dt = (nebstruct_downtime_data *)data;
     store_register_downtime(dt);
+    stream_annotation_changed("downtimes", dt->host_name, dt->service_description);
     g_counters[COUNTER_NEB_CALLBACKS]++;
     pthread_cond_broadcast(&g_wait_cond[WT_ALL]);
     pthread_cond_broadcast(&g_wait_cond[WT_DOWNTIME]);
@@ -448,6 +458,7 @@ int broker_program_data(int event_type __attribute__ ((__unused__)), void *data)
     // check cores last_log_rotation if we should reopen our logfile
     struct nebstruct_program_status_struct *pd = (struct nebstruct_program_status_struct *)data;
     if (pd->type == NEBTYPE_PROGRAMSTATUS_UPDATE) {
+        stream_changed("status", NULL);
         if(pd->last_log_rotation != g_last_log_rotation) {
             g_last_log_rotation = pd->last_log_rotation;
             reopen_logfile();
@@ -470,6 +481,7 @@ void shutdown_threads() {
     size_t i;
 
     g_should_terminate = true;
+    stop_streams();
     close_socket();
 
     /*
@@ -496,6 +508,7 @@ int broker_process(int event_type __attribute__ ((__unused__)), void *data)
     struct nebstruct_process_struct *ps = (struct nebstruct_process_struct *)data;
     if (ps->type == NEBTYPE_PROCESS_EVENTLOOPSTART) {
         g_eventloopstarted = true;
+        start_streams();
         update_timeperiods_cache(time(0));
         do_statistics();
         if (0 != (ret = iobroker_register(nagios_iobs, g_socket_fd, NULL, accept_connection))) {
@@ -571,7 +584,9 @@ int verify_event_broker_options()
 
 void register_callbacks()
 {
-    neb_register_callback(NEBCALLBACK_HOST_STATUS_DATA,      g_nagios_handle, 0, broker_host); // Needed to start threads
+    neb_register_callback(NEBCALLBACK_HOST_STATUS_DATA,      g_nagios_handle, 0, broker_object_status);
+    neb_register_callback(NEBCALLBACK_SERVICE_STATUS_DATA,   g_nagios_handle, 0, broker_object_status);
+    neb_register_callback(NEBCALLBACK_CONTACT_STATUS_DATA,   g_nagios_handle, 0, broker_object_status);
     neb_register_callback(NEBCALLBACK_COMMENT_DATA,          g_nagios_handle, 0, broker_comment); // dynamic data
     neb_register_callback(NEBCALLBACK_DOWNTIME_DATA,         g_nagios_handle, 0, broker_downtime); // dynamic data
     neb_register_callback(NEBCALLBACK_SERVICE_CHECK_DATA,    g_nagios_handle, 0, broker_check); // only for statistics
@@ -587,7 +602,9 @@ void register_callbacks()
 
 void deregister_callbacks()
 {
-    neb_deregister_callback(NEBCALLBACK_HOST_STATUS_DATA,      broker_host);
+    neb_deregister_callback(NEBCALLBACK_HOST_STATUS_DATA,      broker_object_status);
+    neb_deregister_callback(NEBCALLBACK_SERVICE_STATUS_DATA,   broker_object_status);
+    neb_deregister_callback(NEBCALLBACK_CONTACT_STATUS_DATA,   broker_object_status);
     neb_deregister_callback(NEBCALLBACK_COMMENT_DATA,          broker_comment);
     neb_deregister_callback(NEBCALLBACK_DOWNTIME_DATA,         broker_downtime);
     neb_deregister_callback(NEBCALLBACK_SERVICE_CHECK_DATA,    broker_check);

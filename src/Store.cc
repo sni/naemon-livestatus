@@ -4,6 +4,15 @@
 
 #include <string.h>
 #include <sys/time.h>
+#include <sys/socket.h>
+#include <sys/eventfd.h>
+#include <algorithm>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <set>
+#include <string_view>
+#include "store.h"
 
 #include "Store.h"
 #include "Query.h"
@@ -112,6 +121,8 @@ bool Store::answerRequest(InputBuffer *input, OutputBuffer *output, int fd)
         logger(LG_INFO, "Query: %s", line);
     if (!strncmp(line, "GET ", 4))
         answerGetRequest(input, output, lstrip((char *)line + 4), fd);
+    else if (!strcmp(line, "STREAM 1"))
+        stream(input, output, fd);
     else if (!strcmp(line, "GET"))
         answerGetRequest(input, output, "", fd); // only to get error message
     else if (!strncmp(line, "COMMAND ", 8)) {
@@ -127,6 +138,226 @@ bool Store::answerRequest(InputBuffer *input, OutputBuffer *output, int fd)
         output->setError(RESPONSE_CODE_INVALID_REQUEST, "Invalid request method");
     }
     return output->doKeepalive();
+}
+
+namespace {
+const char *stream_tables[] = {"status", "hosts", "services", "comments", "downtimes",
+                               "hostgroups", "servicegroups", "timeperiods", "contacts"};
+typedef map<string, set<void *> > Changes;
+mutex stream_mutex;
+condition_variable stream_condition;
+set<Changes *> subscriptions;
+set<function<void()> *> renders;
+int render_fd = -1;
+
+// Only the Naemon event loop can safely read mutable core object fields.
+int render_rows(int fd, int, void *)
+{
+    eventfd_t count;
+    if (eventfd_read(fd, &count) != 0)
+        return 0;
+    unique_lock<mutex> lock(stream_mutex);
+    auto work = renders;
+    lock.unlock();
+    for (auto *render : work)
+        (*render)();
+    lock.lock();
+    for (auto *render : work)
+        renders.erase(render);
+    stream_condition.notify_all();
+    return 0;
+}
+
+bool on_core_thread(function<void()> render)
+{
+    unique_lock<mutex> lock(stream_mutex);
+    if (render_fd < 0 || eventfd_write(render_fd, 1) != 0)
+        return false;
+    renders.insert(&render);
+    stream_condition.wait(lock, [&render] { return !renders.count(&render); });
+    return render_fd >= 0;
+}
+
+bool send_frame(int fd, const string &name, OutputBuffer *output)
+{
+    string header = name + " " + to_string(output->size()) + "\n";
+    for (const string_view part : {string_view(header), string_view(output->buffer(), output->size())}) {
+        size_t pos = 0;
+        while (pos < part.size() && !output->shouldTerminate()) {
+            ssize_t n = send(fd, part.data() + pos, part.size() - pos, MSG_NOSIGNAL);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                return false;
+            pos += n;
+        }
+    }
+    return !output->shouldTerminate();
+}
+
+bool send_table_frames(int fd, InputBuffer *input, OutputBuffer *output, Table *table,
+                       const string &columns, const set<void *> &changes, bool initial)
+{
+    unsigned index = 0;
+    auto next = changes.begin();
+    bool more;
+    do {
+        more = false;
+        bool rendered = on_core_thread([&] {
+            input->addLine(columns);
+            input->addLine("OutputFormat: json");
+            Query query(input, output, table);
+            if (output->hasError())
+                return;
+            query.start();
+            if (initial && (table == g_table_hosts || table == g_table_services)) {
+                unsigned count = table == g_table_hosts ? num_objects.hosts : num_objects.services;
+                unsigned end = min(index + 256, count);
+                while (index < end && output->size() < 1024 * 1024) {
+                    void *row = table == g_table_hosts ? static_cast<void *>(host_ary[index]) : service_ary[index];
+                    ++index;
+                    if (!query.processDataset(row))
+                        break;
+                }
+                more = index < count;
+            } else if (!initial && !changes.count(NULL)) {
+                for (unsigned n = 0; next != changes.end() && n < 256 && output->size() < 1024 * 1024; ++n)
+                    if (!query.processDataset(*next++))
+                        break;
+                more = next != changes.end();
+            } else {
+                table->answerQuery(&query);
+            }
+            if (!output->hasError())
+                query.finish();
+        });
+        string name = table->name();
+        if (initial && more)
+            name += "+";
+        bool sent = rendered && !output->hasError() && send_frame(fd, name, output);
+        output->reset();
+        if (!sent)
+            return false;
+    } while (more);
+    return true;
+}
+}
+
+void start_streams()
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (fd < 0 || iobroker_register(nagios_iobs, fd, NULL, render_rows) != 0) {
+        logger(LG_ERR, "Cannot register stream renderer");
+        if (fd >= 0)
+            close(fd);
+        return;
+    }
+    render_fd = fd;
+}
+
+void stop_streams()
+{
+    lock_guard<mutex> lock(stream_mutex);
+    if (render_fd >= 0)
+        iobroker_close(nagios_iobs, render_fd);
+    render_fd = -1;
+    renders.clear();
+    stream_condition.notify_all();
+}
+
+void stream_changed(const char *table, void *object)
+{
+    lock_guard<mutex> lock(stream_mutex);
+    for (Changes *changes : subscriptions) {
+        (*changes)[table].insert(object);
+        host *hst = NULL;
+        if (!strcmp(table, "services")) {
+            service *svc = static_cast<service *>(object);
+            for (objectlist *g = svc->servicegroups_ptr; g; g = g->next)
+                (*changes)["servicegroups"].insert(g->object_ptr);
+            hst = svc->host_ptr;
+            if (hst)
+                (*changes)["hosts"].insert(hst);
+        } else if (!strcmp(table, "hosts")) {
+            hst = static_cast<host *>(object);
+        } else if (!strcmp(table, "timeperiods")) {
+            for (host *h = host_list; h; h = h->next)
+                if (h->check_period_ptr == object || h->notification_period_ptr == object)
+                    (*changes)["hosts"].insert(h);
+            for (service *s = service_list; s; s = s->next)
+                if (s->check_period_ptr == object || s->notification_period_ptr == object)
+                    (*changes)["services"].insert(s);
+            for (contact *c = contact_list; c; c = c->next)
+                if (c->host_notification_period_ptr == object || c->service_notification_period_ptr == object)
+                    (*changes)["contacts"].insert(c);
+        }
+        if (hst)
+            for (objectlist *g = hst->hostgroups_ptr; g; g = g->next)
+                (*changes)["hostgroups"].insert(g->object_ptr);
+    }
+    if (!subscriptions.empty())
+        stream_condition.notify_all();
+}
+
+void stream_annotation_changed(const char *table, const char *host_name, const char *description)
+{
+    stream_changed(table, NULL);
+    if (description) {
+        service *svc = find_service(host_name, description);
+        if (svc)
+            stream_changed("services", svc);
+    } else {
+        host *hst = find_host(host_name);
+        if (hst)
+            stream_changed("hosts", hst);
+    }
+}
+
+void Store::stream(InputBuffer *input, OutputBuffer *output, int fd)
+{
+    map<string, string> columns;
+    for (const char *name : stream_tables) {
+        string prefix = string(name) + ": ";
+        string line = input->moreLines() ? input->nextLine() : "";
+        if (line.compare(0, prefix.size(), prefix) || line.size() == prefix.size()) {
+            output->setError(RESPONSE_CODE_INVALID_HEADER, "Expected %scolumns", prefix.c_str());
+            return;
+        }
+        columns[name] = "Columns: " + line.substr(prefix.size());
+    }
+    if (input->moreLines()) {
+        output->setError(RESPONSE_CODE_INVALID_HEADER, "Unexpected stream header");
+        return;
+    }
+    struct timeval timeout = {5, 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    Changes pending;
+    unique_lock<mutex> lock(stream_mutex);
+    subscriptions.insert(&pending);
+    bool initial = true, connected = true;
+    while (connected && !output->shouldTerminate()) {
+        Changes batch;
+        batch.swap(pending);
+        lock.unlock();
+        for (const char *name : stream_tables) {
+            if (!initial && !batch.count(name))
+                continue;
+            connected = send_table_frames(fd, input, output, findTable(name), columns[name], batch[name], initial);
+            if (!connected)
+                break;
+        }
+        if (connected && initial)
+            connected = send_frame(fd, "ready", output);
+        else if (connected && batch.empty())
+            connected = send_frame(fd, "ping", output);
+        initial = false;
+        lock.lock();
+        if (connected && pending.empty())
+            stream_condition.wait_for(lock, chrono::seconds(1), [&pending] {
+                return !pending.empty() || render_fd < 0;
+            });
+    }
+    subscriptions.erase(&pending);
 }
 
 void Store::answerCommandRequest(const char *command, OutputBuffer *output)

@@ -8,6 +8,7 @@
 
 #include "TimeperiodsCache.h"
 #include "nagios.h"
+#include "store.h"
 #include "logger.h"
 
 TimeperiodsCache::TimeperiodsCache()
@@ -55,6 +56,7 @@ void TimeperiodsCache::update(time_t now)
         else if (it->second != is_in) {
             logTransition(tp->name, it->second ? 1 : 0, is_in ? 1 : 0);
             it->second = is_in;
+            stream_changed("timeperiods", tp);
         }
 
         tp = tp->next;

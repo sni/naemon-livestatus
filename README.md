@@ -12,7 +12,7 @@ Naemon Livestatus is published under the GPL-2.0 license, see [LICENSE](https://
 
 ## Differences between mk_livestatus and naemons fork of livestatus
 
-Three additions to Livestatus Query Language were added:
+This module extends the Livestatus Query Language.
 
 ### Sorting
 
@@ -71,6 +71,38 @@ will result in something like this:
       "total_count":22
     }
 ```
+
+### Streaming updates
+
+Send `STREAM 1` on a dedicated socket. Specify the columns for each table
+in the order shown below. End the request with a blank line.
+
+```
+STREAM 1
+status: program_start nagios_pid
+hosts: name state plugin_output
+services: host_name description state plugin_output
+comments: id host_name service_description comment
+downtimes: id host_name service_description start_time end_time
+hostgroups: name num_hosts_down
+servicegroups: name num_services_crit
+timeperiods: name in
+contacts: name modified_attributes
+
+```
+
+Each frame starts with `<table> <byte count>\n`, followed by exactly that
+many bytes of JSON. The initial snapshot contains all rows. A `hosts+` or
+`services+` frame contains part of the snapshot; the frame without `+`
+ends that table. After
+`ready 0\n`, host, service, group, timeperiod and contact frames contain
+the current rows for changed objects. Status, comments and downtimes frames
+replace the entire corresponding table, including when it becomes empty.
+`ping 0\n` carries no data.
+
+The server records changes before it starts the snapshot. Multiple changes
+to one object can produce a single row. After EOF or an incomplete frame,
+reconnect for a fresh snapshot. The stream has no event history.
 
 ## About Naemon
 

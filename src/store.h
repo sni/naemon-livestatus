@@ -13,6 +13,10 @@ extern "C"
 #endif
 
     void store_init();
+    void stream_changed(const char *table, void *object);
+    void stream_annotation_changed(const char *table, const char *host_name, const char *description);
+    void start_streams();
+    void stop_streams();
     void store_deinit();
     void store_register_comment(nebstruct_comment_data *);
     void store_register_downtime(nebstruct_downtime_data *);

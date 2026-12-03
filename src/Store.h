@@ -58,6 +58,7 @@ public:
 
 private:
     Table *findTable(string name);
+    void stream(InputBuffer *, OutputBuffer *, int);
     void answerGetRequest(InputBuffer *, OutputBuffer *, const char *, int fd);
     void answerCommandRequest(const char *, OutputBuffer *);
 };
